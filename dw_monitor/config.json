@@ -1,0 +1,20 @@
+{
+  "telegram": {
+    "bot_token": ""
+  },
+  "polling": {
+    "default_interval_sec": 15,
+    "cooldown_sec": 1200,
+    "confirm_reads": 2,
+    "per_exchange": {}
+  },
+  "paths": {
+    "sqlite": "./data/dw.sqlite",
+    "log_app": "./logs/app.log",
+    "log_alerts": "./logs/alerts.log"
+  },
+  "testing": {
+    "alert_on_init": true,
+    "alert_immediate": true
+  }
+}

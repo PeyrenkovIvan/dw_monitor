@@ -1,0 +1,187 @@
+# adapters/xt.py  (v3: supportChains + correct flags/fields)
+import aiohttp
+from typing import Dict, Optional, List, Any
+
+from .base import ExchangeAdapter
+
+
+class XTAdapter(ExchangeAdapter):
+    name = "xt.com"
+
+    BASE_URL = "https://sapi.xt.com"
+    ENDPOINT = "/v4/public/wallet/support/currency"
+
+    # ---------- helpers ----------
+    @staticmethod
+    def _norm_net(name: str) -> str:
+        if not name: return "All"
+        n = str(name).upper()
+        if "TRC" in n: return "TRC20"
+        if "BEP" in n or "BSC" in n: return "BEP20"
+        if "ERC" in n or "ETH" in n: return "ERC20"
+        if "ARBITRUM" in n: return "Arbitrum"
+        if "OPTIMISM" in n: return "Optimism"
+        if "POLYGON" in n or "MATIC" in n: return "Polygon"
+        if "SOL" in n: return "Solana"
+        if "TON" in n: return "TON"
+        return n
+
+    @staticmethod
+    def _to_bool(v) -> bool:
+        if isinstance(v, bool): return v
+        if isinstance(v, (int, float)): return v == 1
+        if isinstance(v, str):
+            return v.strip().lower() in ("1","true","enabled","enable","yes","on","open")
+        return False
+
+    @staticmethod
+    def _to_float(v):
+        if v in (None, ""): return None
+        try: return float(v)
+        except Exception: return None
+
+    @staticmethod
+    def _pick(obj: Dict[str, Any], *keys: str):
+        for k in keys:
+            if k in obj: return obj[k]
+        return None
+
+    # ---------- http ----------
+    async def _get_json(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        url = f"{self.BASE_URL}{self.ENDPOINT}"
+        timeout = aiohttp.ClientTimeout(total=12)
+        async with aiohttp.ClientSession(
+            timeout=timeout,
+            headers={"Accept": "application/json", "User-Agent": "dw-monitor/1.0"}
+        ) as session:
+            async with session.get(url, params=params) as r:
+                text = await r.text()
+                try:
+                    js = await r.json()
+                except Exception:
+                    js = {"__parse_error__": True}
+                js["__status__"] = r.status
+                js["__url__"] = str(r.url)
+                js["__raw_snippet__"] = (text[:1000] if text else None)
+                return js
+
+    # ---------- parsing ----------
+    def _extract_nodes(self, data: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """
+        Приводим к списку узлов: {"currency": "USDT", "chains": [ {...}, ... ]}
+        XT часто кладёт сети в ключ supportChains.
+        """
+        nodes: List[Dict[str, Any]] = []
+        root = data.get("result")
+        if root is None:
+            root = data.get("data")
+        if isinstance(root, dict):
+            root = [root]
+        if not isinstance(root, list):
+            return nodes
+
+        for it in root:
+            if not isinstance(it, dict):
+                continue
+            currency = self._pick(it, "currency", "asset", "symbol", "ccy") or ""
+            chains = (
+                it.get("chains")
+                or it.get("networkList")
+                or it.get("supportChains")  # <-- главный ключ у XT
+                or []
+            )
+            if isinstance(chains, dict):
+                chains = [chains]
+            if not isinstance(chains, list):
+                chains = []
+            nodes.append({"currency": str(currency), "chains": chains})
+        return nodes
+
+    def _parse_chain_entry(self, ch: Dict[str, Any]) -> Dict[str, Any]:
+        # имя сети
+        chain_name = self._pick(ch, "chain", "network", "name", "chainName", "symbol", "shortName") or ""
+        # статусы (у XT обычно depositEnabled/withdrawEnabled)
+        deposit_en = self._to_bool(self._pick(ch, "depositEnabled", "depositEnable", "canDeposit", "deposit", "depositStatus", "openDeposit"))
+        withdraw_en = self._to_bool(self._pick(ch, "withdrawEnabled", "withdrawEnable", "canWithdraw", "withdraw", "withdrawStatus", "openWithdraw"))
+        # метрики (минималки и комиссия часто как строки)
+        fee = self._to_float(self._pick(ch, "withdrawFeeAmount", "withdrawFee", "fee", "withdraw_fee"))
+        min_dep = self._to_float(self._pick(ch, "depositMinAmount", "minDeposit", "minDepositAmount", "min_deposit", "minDepositAmt"))
+
+        return {
+            "name": self._norm_net(chain_name),
+            "deposit": "enabled" if deposit_en else "disabled",
+            "withdraw": "enabled" if withdraw_en else "disabled",
+            "fee": fee,
+            "min": min_dep,
+        }
+
+    # ---------- public ----------
+    async def fetch_status(self, asset_input: str, network: Optional[str]) -> Dict:
+        symbol_up = (asset_input or "").upper().strip()
+
+        # 1) пробуем с фильтром currency
+        data = await self._get_json({"currency": symbol_up})
+        url = (data or {}).get("__url__") or f"{self.BASE_URL}{self.ENDPOINT}"
+
+        def error_payload(msg: str, dbg: Any = None):
+            return {
+                "deposit": "disabled",
+                "withdraw": "disabled",
+                "networks": [],
+                "source": {"type": "api", "url": url, "error": msg, "debug": dbg},
+            }
+
+        if not isinstance(data, dict) or data.get("__status__") != 200:
+            return error_payload(f"http {data.get('__status__') if isinstance(data, dict) else 'unknown'}")
+
+        # rc может быть 0, а может отсутствовать — оба варианта принимаем
+        if data.get("rc") not in (0, "0", None):
+            # пробуем без фильтра
+            alt = await self._get_json({})
+            if isinstance(alt, dict) and alt.get("__status__") == 200 and alt.get("rc") in (0, "0", None):
+                data, url = alt, alt.get("__url__", url)
+            else:
+                return error_payload(f"rc={data.get('rc')}", data.get("__raw_snippet__"))
+
+        nodes = self._extract_nodes(data)
+
+        # найдём нужную монету
+        pick = None
+        for n in nodes:
+            if (n.get("currency") or "").upper() == symbol_up:
+                pick = n
+                break
+
+        if not pick:
+            # ещё одна попытка: общий список
+            alt = await self._get_json({})
+            if isinstance(alt, dict) and alt.get("__status__") == 200:
+                url = alt.get("__url__", url)
+                nodes = self._extract_nodes(alt)
+                for n in nodes:
+                    if (n.get("currency") or "").upper() == symbol_up:
+                        pick = n
+                        break
+
+        if not pick:
+            return error_payload("asset not found", data.get("__raw_snippet__"))
+
+        chains = pick.get("chains") or []
+        if not isinstance(chains, list) or not chains:
+            return error_payload("no chains in node", {"node": pick, "snippet": data.get("__raw_snippet__")})
+
+        nets: List[Dict[str, Any]] = [self._parse_chain_entry(ch) for ch in chains if isinstance(ch, dict)]
+
+        if network:
+            want = network.strip().upper()
+            nets = [n for n in nets if (n.get("name") or "").upper() == want]
+
+        dep_any = any(n["deposit"] == "enabled" for n in nets)
+        wd_any = any(n["withdraw"] == "enabled" for n in nets)
+
+        return {
+            "deposit": "enabled" if dep_any else "disabled",
+            "withdraw": "enabled" if wd_any else "disabled",
+            "networks": nets,
+            "source": {"type": "api", "url": url},
+        }
